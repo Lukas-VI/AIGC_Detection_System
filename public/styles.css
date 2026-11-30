@@ -2087,3 +2087,17 @@ td.prob,
 td.time {
   white-space: nowrap;
 }
+
+/* ===== OPA 取证：关于页配置 + 详情面板附加信息 ===== */
+.opa-config { display: grid; gap: 12px; }
+.opa-row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+.opa-row .provider-field { flex: 1; min-width: 260px; }
+.opa-parts { display: grid; gap: 6px; margin-top: 8px; }
+.opa-part { display: grid; grid-template-columns: 58px 1fr 44px; gap: 8px; align-items: center; font-size: 12.5px; }
+.opa-part-track { height: 6px; border-radius: 99px; background: rgba(255, 255, 255, .12); overflow: hidden; }
+.opa-part-fill { display: block; height: 100%; background: #4f8cff; }
+.opa-part.is-top .opa-part-fill { background: #ff5d6c; }
+.opa-part-value { text-align: right; color: var(--muted, #93a0bd); }
+.opa-overlay { width: 100%; border-radius: 10px; margin-top: 8px; display: block; }
+.opa-members { font-size: 12.5px; line-height: 1.9; color: var(--muted, #93a0bd); }
+.opa-note { font-size: 12px; line-height: 1.8; color: var(--muted, #93a0bd); margin-top: 8px; }

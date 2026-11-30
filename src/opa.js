@@ -1,6 +1,10 @@
 import { OPA_URL } from './config.js';
 import { HttpError } from './errors.js';
 
+/** 虚拟模型 id：不走 ONNX，直接由 OPA 侧车回答 */
+export const OPA_MODEL_ID = 'opa-forensics';
+export const OPA_MODEL_NAME = 'OPA 真伪取证（零伪造训练）';
+
 /**
  * OPA 取证侧车（Python）的转发层。
  *
@@ -58,3 +62,43 @@ export const opaGallery = (dir, force = false) =>
 
 export const opaGalleryReset = () =>
   call('/gallery/reset', { method: 'POST', body: {} });
+
+/**
+ * 把侧车的分析结果映射成平台既有的结果结构，让 OPA 与其它模型共用同一套
+ * 表格 / 详情 / 统计 / 导出，而不需要一个独立页面。
+ *
+ * 注意分数语义：我们的检测器**没有标定好的概率**（Celeb-DF 真实帧的中位数就有 0.86），
+ * 所以 fakeProbability 用的是「可疑度」= 分数高于参考集中真实图像的百分比。
+ * 详情面板会明确写出这一点，不能当成校准过的概率去用。
+ */
+export function opaDetectResult(payload, elapsedMs) {
+  const det = payload?.detection ?? {};
+  const pct = Number.isFinite(det.percentile) ? det.percentile : null;
+  const suspicion = pct == null ? 0.5 : Math.min(1, Math.max(0, pct / 100));
+  const label = det.flagged ? 'fake' : 'real';
+  return {
+    model: OPA_MODEL_ID,
+    label,
+    fakeProbability: suspicion,
+    realProbability: 1 - suspicion,
+    elapsedMs: Math.round(elapsedMs),
+    percentiles: pct,
+    heatmap: Array.isArray(payload?.heatmap) ? payload.heatmap : null,
+    heatmapSize: payload?.heatmapSize ?? null,
+    opa: {
+      ensemble: det.ensemble ?? null,
+      members: det.members ?? {},
+      spread: det.spread ?? null,
+      percentile: pct,
+      reference: det.reference ?? null,
+      referenceN: det.reference_n ?? null,
+      flagged: Boolean(det.flagged),
+      derivedDetection: payload?.derived_detection ?? null,
+      parts: Array.isArray(payload?.parts) ? payload.parts : [],
+      evidence: payload?.evidence ?? null,
+      overlay: payload?.overlay ?? null,
+      attribution: payload?.attribution ?? null,
+      notes: payload?.notes ?? [],
+    },
+  };
+}

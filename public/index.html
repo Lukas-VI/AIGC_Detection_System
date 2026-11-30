@@ -19,7 +19,6 @@
         <nav class="nav-tabs">
           <button class="nav-btn active" data-target="detect">分析</button>
           <button class="nav-btn" data-target="results">报告</button>
-          <a class="nav-btn" href="./forensics.html" title="零伪造训练的真伪取证：检测+定位+开集归因">取证</a>
           <button class="nav-btn" data-target="about">关于</button>
         </nav>
       </div>
@@ -293,6 +292,9 @@
         </div>
         <div class="about-content">
           <p>基于 Effort CLIP ViT-L/14 鉴别模型的二分类鉴别平台，并支持接入多模态大模型进行辅助研判。</p>
+          <p>另内置一套<strong>零伪造训练</strong>的取证模型（OPA）：训练完全不使用任何伪造样本，
+             可同时给出真伪判定、8 个具名部位的可疑位置与开集工具归因。在模型下拉选单中选择
+             “OPA 真伪取证（零伪造训练）” 即可，其结果与其它模型共用同一套展示。</p>
           <p>版本：v1.0.0</p>
         </div>
 
@@ -320,6 +322,38 @@
             <p id="multimodal-save-hint" class="hint"></p>
           </form>
           <p class="hint">设置会保存到项目根目录的 .env；提示词可在“分析图片”的模型下拉选单中修改。</p>
+        </div>
+
+        <div class="provider-config">
+          <div class="panel-head">
+            <h2>取证模型（OPA · 零伪造训练）</h2>
+            <span id="opa-status" class="hint">读取中…</span>
+          </div>
+
+          <div class="opa-config">
+            <div class="opa-row">
+              <label class="provider-field">
+                <span>真实图目录（重定检测阈值 · 零标签）</span>
+                <input id="opa-calib-dir" type="text" autocomplete="off"
+                       placeholder="例如 D:\celebdf_frames\real">
+              </label>
+              <button id="opa-calib-btn" class="btn" type="button">重定阈值</button>
+            </div>
+            <div class="opa-row">
+              <label class="provider-field">
+                <span>工具图库目录（每个子目录 = 一个生成工具，k-shot 注册）</span>
+                <input id="opa-gallery-dir" type="text" autocomplete="off"
+                       placeholder="例如 E:\datasets\kshot_tools\tools">
+              </label>
+              <button id="opa-gallery-btn" class="btn" type="button">注册工具</button>
+            </div>
+            <p id="opa-hint" class="hint"></p>
+            <p class="hint">
+              该模型不输出校准概率，而是输出“可疑度 = 分数高于参考集中真实图像的比例”。
+              参考集默认来自训练同域的真实帧，可用你自己领域的真实图重定；工具注册只用真实
+              图像的嵌入做检索，新工具无需重新训练。
+            </p>
+          </div>
         </div>
       </section>
     </div>

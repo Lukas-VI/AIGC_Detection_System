@@ -4,7 +4,8 @@ import { MAX_UPLOAD_BYTES } from './config.js';
 import { HttpError, asyncHandler } from './errors.js';
 import { imageToTensor } from './image.js';
 import { modelManager } from './models.js';
-import { opaAnalyze, opaCalibrate, opaGallery, opaGalleryReset, opaStatus } from './opa.js';
+import { opaAnalyze, opaCalibrate, opaDetectResult, opaGallery, opaGalleryReset, opaStatus,
+         OPA_MODEL_ID } from './opa.js';
 import {
   MULTIMODAL_MODEL_ID,
   detectWithProvider,
@@ -63,6 +64,16 @@ api.post('/detect', upload.single('image'), asyncHandler(async (req, res) => {
       prompt: typeof req.body.prompt === 'string' ? req.body.prompt : '',
     });
     res.json({ file: name, ...result });
+    return;
+  }
+
+  // OPA 取证模型由本地 Python 侧车回答，结果结构与其它模型一致，
+  // 因此直接复用同一套结果表格 / 详情 / 统计 / 导出
+  if (modelId === OPA_MODEL_ID) {
+    const startedAt = Date.now();
+    const base64 = req.file.buffer.toString('base64');
+    const payload = await opaAnalyze(base64, name);
+    res.json({ file: name, ...opaDetectResult(payload, Date.now() - startedAt) });
     return;
   }
 

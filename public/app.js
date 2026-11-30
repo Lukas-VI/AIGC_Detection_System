@@ -112,6 +112,12 @@ const el = {
   detailName: document.getElementById('detail-name'),
   detailSummary: document.getElementById('detail-summary'),
   detailColumns: document.getElementById('detail-columns'),
+  opaStatus: document.getElementById('opa-status'),
+  opaCalibDir: document.getElementById('opa-calib-dir'),
+  opaCalibBtn: document.getElementById('opa-calib-btn'),
+  opaGalleryDir: document.getElementById('opa-gallery-dir'),
+  opaGalleryBtn: document.getElementById('opa-gallery-btn'),
+  opaHint: document.getElementById('opa-hint'),
 };
 
 const PROJECT_FORMAT = 'aigc-detect-project';
@@ -2070,6 +2076,8 @@ function buildDetailColumn(item, result, index, total) {
          </section>`
       : ''}
 
+    ${result.opa ? buildOpaSection(result.opa) : ''}
+
     <section class="detail-section">
       <div class="detail-section-head">
         <h3>模型热力图</h3>
@@ -2646,6 +2654,7 @@ async function init() {
   }
 
   await loadProviderSettings();
+  bindOpaConfig();
 }
 
 /* ===== 主题切换逻辑 ===== */
@@ -2692,6 +2701,134 @@ function initTheme() {
       applyTheme('system');
     }
   });
+}
+
+/* ===== OPA 取证：详情面板附加信息 + 关于页配置 ===== */
+
+/**
+ * 在模型详情里追加取证证据。刻意写清楚分数的含义：这不是校准概率，
+ * 而是「分数高于参考集中真实图像的比例」，避免被误读。
+ */
+function buildOpaSection(opa) {
+  if (!opa) return '';
+  const pct = opa.percentile;
+  const parts = opa.parts ?? [];
+  const max = parts.reduce((m, p) => Math.max(m, p.score ?? 0), 1e-6);
+  const partRows = parts
+    .map((p, index) => {
+      const width = Math.max(2, ((p.score ?? 0) / max) * 100);
+      return `<div class="opa-part ${index === 0 ? 'is-top' : ''}">
+          <span>${escapeHtml(p.zh ?? p.name ?? '')}</span>
+          <span class="opa-part-track"><i class="opa-part-fill" style="width:${width.toFixed(1)}%"></i></span>
+          <span class="opa-part-value mono">${(p.score ?? 0).toFixed(2)}</span>
+        </div>`;
+    })
+    .join('');
+
+  const members = Object.entries(opa.members ?? {})
+    .map(([name, value]) => `${escapeHtml(name)} <b class="mono">${Number(value).toFixed(3)}</b>`)
+    .join(' · ');
+
+  const attribution = opa.attribution
+    ? `<div class="opa-note">
+         工具归因（k-shot 检索）：<b>${escapeHtml(opa.attribution.top?.[0]?.tool ?? '—')}</b>
+         （相似度 ${Number(opa.attribution.top?.[0]?.similarity ?? 0).toFixed(3)}，
+         领先 ${Number(opa.attribution.margin ?? 0).toFixed(3)}，图库 ${opa.attribution.gallery_size} 个工具）
+       </div>`
+    : '';
+
+  const notes = (opa.notes ?? []).length
+    ? `<div class="opa-note">提示：${escapeHtml(opa.notes.join('；'))}</div>`
+    : '';
+
+  return `<section class="detail-section">
+      <div class="detail-section-head">
+        <h3>取证证据（零伪造训练）</h3>
+        <span class="hint">${opa.flagged ? '超出参考阈值' : '未见异常'}</span>
+      </div>
+      <p class="detail-value">
+        可疑度 <b class="mono">${pct == null ? '—' : `${pct.toFixed(1)}%`}</b>
+        —— 该图分数高于参考集中 ${opa.referenceN ?? '—'} 张真实图像的这一比例
+        （参考：${escapeHtml(opa.reference ?? '未标定')}）。这不是校准概率。
+      </p>
+      ${members ? `<div class="opa-members">检测成员：${members}</div>` : ''}
+      ${parts.length ? `<div class="opa-parts">${partRows}</div>` : '<div class="opa-note">未检测到人脸，无法给出部位证据。</div>'}
+      ${attribution}
+      ${opa.overlay ? `<img class="opa-overlay" alt="部位叠加图" src="data:image/png;base64,${opa.overlay}">` : ''}
+      ${notes}
+    </section>`;
+}
+
+async function refreshOpaStatus() {
+  if (!el.opaStatus) return;
+  try {
+    const status = await api('/api/opa/status');
+    const det = (status.detectors ?? []).join(' / ') || '未加载';
+    const cal = status.calibration
+      ? `${status.calibration.source}（${status.calibration.n} 张真实图）`
+      : '未标定';
+    const gallery = status.gallery
+      ? `${Object.keys(status.gallery.per_tool).length} 个工具`
+      : '未注册';
+    el.opaStatus.textContent = `设备 ${status.device} · 检测器 ${det} · 参考分布 ${cal} · 工具库 ${gallery}`;
+  } catch (error) {
+    el.opaStatus.textContent = `侧车未启动：${error.message}`;
+  }
+}
+
+function bindOpaConfig() {
+  if (!el.opaCalibBtn || !el.opaGalleryBtn) return;
+
+  el.opaCalibBtn.addEventListener('click', async () => {
+    const dir = (el.opaCalibDir?.value ?? '').trim();
+    if (!dir) {
+      if (el.opaHint) el.opaHint.textContent = '请填写真实图目录';
+      return;
+    }
+    if (el.opaHint) el.opaHint.textContent = '正在用真实图重定阈值…';
+    try {
+      const out = await api('/api/opa/calibrate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dir }),
+      });
+      if (el.opaHint) {
+        el.opaHint.textContent = out.ok
+          ? `已用 ${out.n} 张真实图重定阈值：p50 ${out.p50.toFixed(3)}，p95 ${out.p95.toFixed(3)}`
+          : `失败：${out.error}`;
+      }
+      refreshOpaStatus();
+    } catch (error) {
+      if (el.opaHint) el.opaHint.textContent = `失败：${error.message}`;
+    }
+  });
+
+  el.opaGalleryBtn.addEventListener('click', async () => {
+    const dir = (el.opaGalleryDir?.value ?? '').trim();
+    if (!dir) {
+      if (el.opaHint) el.opaHint.textContent = '请填写工具图库目录';
+      return;
+    }
+    if (el.opaHint) el.opaHint.textContent = '正在注册工具图库…';
+    try {
+      const out = await api('/api/opa/gallery', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dir }),
+      });
+      if (el.opaHint) {
+        el.opaHint.textContent = out.ok
+          ? `已注册 ${Object.keys(out.per_tool).length} 个工具：` +
+            Object.entries(out.per_tool).map(([k, v]) => `${k}(${v})`).join('、')
+          : `失败：${out.error}`;
+      }
+      refreshOpaStatus();
+    } catch (error) {
+      if (el.opaHint) el.opaHint.textContent = `失败：${error.message}`;
+    }
+  });
+
+  refreshOpaStatus();
 }
 
 /* ===== 页面视图切换 ===== */

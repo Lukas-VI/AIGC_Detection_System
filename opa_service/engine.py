@@ -30,6 +30,7 @@ from PIL import Image, ImageDraw
 from model import PARTS, PART_ZH, DetectorNet, LocaliserAIO, face_landmarks, part_masks
 
 SZ = 256
+GRID = 32          # 证据栅格边长（复用平台详情页的 heatmap 展示）
 DEFAULT_WEIGHTS = r"E:\sysu-exchange\Projects\OPA\weights"
 DET_MEMBERS = ["ffpp_sbiL", "ffpp_sbiL_b", "sbiL_cnxb"]
 LOC_CKPT = "aio_loconly"
@@ -127,17 +128,30 @@ class OpaEngine:
         emb = F.normalize((F.normalize(emb, dim=-1) + F.normalize(emb2, dim=-1)) / 2, dim=-1)
         return float(torch.sigmoid(det).item()), parts, emb[0].float().cpu().numpy()
 
-    def _overlay(self, im: Image.Image, scores: np.ndarray, top: list[int]) -> str:
-        """把被判为可疑的部位画成半透明红色区域，返回 PNG 的 base64"""
+    def _overlay(self, im: Image.Image, scores: np.ndarray, top: list[int]):
+        """把被判为可疑的部位画成半透明红色区域。
+
+        同时返回一张 32x32 的**证据栅格**：每个部位按其证据强度加权后取最大值。
+        平台的详情面板本来就会画 heatmap（heatmap + heatmapSize），
+        这样我们的部位证据可以直接复用同一套展示，而不是另开一个页面。
+        """
         base = im.convert("RGB").resize((SZ, SZ), Image.BICUBIC)
         got = face_landmarks(np.asarray(base), self.yunet)
         ov = Image.new("RGBA", (SZ, SZ), (0, 0, 0, 0))
         dr = ImageDraw.Draw(ov)
+        grid = np.zeros((GRID, GRID), np.float32)
         if got is None:
             dr.rectangle([4, 4, SZ - 5, SZ - 5], outline=(255, 190, 0, 220), width=2)
         else:
             box, lm = got
             pm = part_masks(box, lm, (SZ, SZ))
+            for j in range(len(PARTS)):
+                m = (pm[PARTS[j]] > 127).astype(np.float32)
+                if m.sum() == 0:
+                    continue
+                small = np.asarray(Image.fromarray((m * 255).astype(np.uint8))
+                                   .resize((GRID, GRID), Image.BILINEAR), np.float32) / 255.
+                grid = np.maximum(grid, small * float(scores[j]))
             for j in top:
                 m = pm[PARTS[j]] > 127
                 layer = np.zeros((SZ, SZ, 4), np.uint8)
@@ -149,7 +163,7 @@ class OpaEngine:
         out = Image.alpha_composite(base.convert("RGBA"), ov).convert("RGB")
         buf = io.BytesIO()
         out.save(buf, format="PNG")
-        return base64.b64encode(buf.getvalue()).decode("ascii")
+        return base64.b64encode(buf.getvalue()).decode("ascii"), grid.reshape(-1).tolist()
 
     def analyze(self, raw: bytes) -> dict:
         im = Image.open(io.BytesIO(raw)).convert("RGB")
@@ -180,9 +194,11 @@ class OpaEngine:
                 {"name": PARTS[j], "zh": PART_ZH[PARTS[j]], "score": float(parts[j])}
                 for j in order]
             res["derived_detection"] = det_s
-            top1 = [int(order[0])]
             top2 = [int(j) for j in order[:2]]
-            res["overlay"] = self._overlay(im, parts, top2)
+            overlay_b64, grid = self._overlay(im, parts, top2)
+            res["overlay"] = overlay_b64
+            res["heatmap"] = grid           # 32x32，平台详情页直接画
+            res["heatmapSize"] = GRID
             res["evidence"] = {
                 "top1": PART_ZH[PARTS[int(order[0])]],
                 "top2": [PART_ZH[PARTS[int(j)]] for j in top2],
@@ -190,12 +206,14 @@ class OpaEngine:
             }
             # ---- 3. open-set attribution (only if a gallery was registered)
             if self.gallery:
-                q = emb
+                q = np.asarray(emb, np.float32).reshape(-1)
                 if self._whiten is not None:
                     mu, M = self._whiten
-                    q = (q - mu) @ M
+                    q = (q - np.asarray(mu, np.float32).reshape(-1)) @ M
                 q = q / (np.linalg.norm(q) + 1e-9)
-                sims = {t: float(q @ p) for t, p in self.gallery.items()}
+                # 每个工具原型可能带前导维度，压平后再点积，避免 (1,) 形状拿去 float()
+                sims = {t: float(np.dot(q, np.asarray(p, np.float32).reshape(-1)))
+                        for t, p in self.gallery.items()}
                 ranked = sorted(sims.items(), key=lambda kv: -kv[1])
                 res["attribution"] = {
                     "top": [{"tool": t, "similarity": s} for t, s in ranked[:3]],
@@ -262,8 +280,15 @@ class OpaEngine:
             if not protos:
                 return {"ok": False, "error": "没有找到任何工具子目录"}
 
-            # 白化：优先用 real 子目录，否则用全部原型样本一起估计
-            ref = real_paths
+            # 白化：优先用图库里的 real 子目录；其次用**同级目录**的 real
+            # （规范化 k-shot 工具集就是 tools/ 与 real/ 并列）；最后才退化到图库自身。
+            # 用伪造样本估计白化会让余弦相似度整体塌到 0.01 量级，排序也随之失真。
+            ref = list(real_paths)
+            if not ref:
+                sib = base.parent / "real"
+                if sib.is_dir():
+                    ref = [q for q in sorted(sib.rglob("*"))
+                           if q.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
             if not ref:
                 ref = [q for sub in base.iterdir() if sub.is_dir()
                        for q in list(sub.rglob("*"))[:40]
@@ -282,7 +307,7 @@ class OpaEngine:
                     self._whiten = (mu, V @ np.diag(1 / np.sqrt(np.maximum(w, 1e-8))) @ V.T)
             self.gallery = protos
             self.gallery_meta = {"root": str(base), "per_tool": meta,
-                                 "real_samples": len(real_paths),
+                                 "real_samples": len(ref),
                                  "whitened": self._whiten is not None}
             return {"ok": True, **self.gallery_meta}
 

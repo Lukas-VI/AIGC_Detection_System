@@ -155,3 +155,72 @@ python opa_service\make_calibration.py --n 600   # 重新生成默认参考分�
 python opa_service\selftest.py                   # 直连侧车的冒烟测试
 node  tools\opa_e2e_test.mjs                      # 走平台 API 的端到端测试
 ```
+
+## 取证模型（OPA）· 零伪造训练
+
+平台内置一套「训练完全不使用任何伪造样本」的取证模型，在**分析页面**的模型下拉选单里选择
+**“OPA 真伪取证（零伪造训练）”** 即可，与其它模型共用同一套结果表格、详情侧栏、统计与导出。
+
+### 它给出的三件事
+
+| 能力 | 在界面上的位置 |
+|---|---|
+| **检测** | 行内判定 + 伪造/真实概率条；详情里写明“可疑度 = 分数高于参考真实图的比例” |
+| **定位** | 详情里的 8 个具名部位证据条形 + 热力图（复用平台的 heatmap 画布）+ 部位叠加图 |
+| **开集归因** | 详情里给出最可能的生成工具与相似度（需要先在“关于”页注册工具图库） |
+
+### 为什么分数不是概率
+
+检测器的原始 sigmoid **未标定**（Celeb-DF 真实帧的中位数就有 0.86），直接当概率会把大量真实照片
+判成伪造。平台因此报告
+
+> 可疑度 = 这张图的分数高于参考集中多少比例的真实图像
+
+参考集默认来自 `opa_service/calibration.json`（训练同域真实帧），也可在**关于 → 取证模型**里
+用你自己领域的真实图重定阈值（`POST /api/opa/calibrate`，零标签、零伪造）。
+
+同一处还可以注册工具图库（`POST /api/opa/gallery`）：每个子目录是一个工具，
+样本取 `<tool>/support/`（若存在），因此不会把 query 当支持样本。
+现成的工具集：`E:\datasets\kshot_tools\tools`（25 个工具，见该目录 README）。
+
+### 实测（走平台 API）
+
+| 项目 | 数值 |
+|---|---|
+| 检测：同域参考下的真实/伪造 | 真实 pct 70.8（不报警）、伪造 pct 97.5（报警） |
+| 归因：25 工具 top-1（20-shot） | **49.3%**（chance 4%）；5-way 情节 **74.4%** |
+| 单图耗时 | 150–250 ms（GPU） |
+
+### 启动
+
+```powershell
+start_opa.bat     # 侧车（Python + PyTorch，默认 3210）
+npm start         # 平台（默认 3100）
+```
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `OPA_WEIGHTS_DIR` | `E:\sysu-exchange\Projects\OPA\weights` | 权重目录（`aio_loconly.pt`、`ffpp_sbiL*.pt`、`face\yunet.onnx`） |
+| `OPA_YUNET` | `%OPA_WEIGHTS_DIR%\face\yunet.onnx` | YuNet 人脸检测器（部位几何用） |
+| `OPA_PORT` / `OPA_URL` | `3210` / `http://127.0.0.1:3210` | 侧车端口 / 平台侧访问地址 |
+
+侧车与权重解耦：只通过环境变量指向训练仓库，不复制大文件。
+
+### 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/models` | 含虚拟模型 `opa-forensics` |
+| POST | `/api/detect` | `model=opa-forensics` 时由侧车回答，返回与其它模型一致的结构 |
+| GET | `/api/opa/status` | 模型 / 参考分布 / 图库状态 |
+| POST | `/api/opa/calibrate` | `{dir}` 用真实图重定阈值 |
+| POST | `/api/opa/gallery` | `{dir}` 注册工具图库（子目录 = 工具） |
+
+### 自检
+
+```powershell
+python opa_service\make_calibration.py --n 600   # 重新生成默认参考分布
+python opa_service\selftest.py                   # 直连侧车
+node  tools\opa_e2e_test.mjs                      # 走平台 API
+node  tools\opa_gallery_check.mjs                 # 归因准确率抽查
+```

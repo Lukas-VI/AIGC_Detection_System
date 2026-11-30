@@ -5,6 +5,7 @@ import * as ort from 'onnxruntime-node';
 import { INFERENCE_THREADS, ONNX_DIR, WEIGHT_DIR } from './config.js';
 import { HttpError } from './errors.js';
 import { MULTIMODAL_MODEL_ID, MULTIMODAL_MODEL_NAME, getProviderSettings } from './multimodal.js';
+import { OPA_MODEL_ID, OPA_MODEL_NAME } from './opa.js';
 
 const IDLE_STATE = Object.freeze({ status: 'idle', phase: 'idle', progress: 0, error: null, loadMs: null });
 
@@ -78,6 +79,21 @@ class ModelManager {
       loadMs: null,
     });
 
+    // OPA 取证模型同样走本地侧车，不需要 ONNX，也不占用本进程显存
+    models.push({
+      id: OPA_MODEL_ID,
+      displayName: OPA_MODEL_NAME,
+      pthSize: null,
+      onnxAvailable: true,
+      onnxSize: null,
+      kind: 'opa',
+      status: 'ready',
+      phase: 'ready',
+      progress: 1,
+      error: null,
+      loadMs: null,
+    });
+
     return {
       activeId: this.#activeId,
       models: models.sort((a, b) => a.displayName.localeCompare(b.displayName)),
@@ -86,6 +102,11 @@ class ModelManager {
 
   /** 开始后台加载模型；已加载的模型不会因为加载新模型而被卸载 */
   async startLoad(id) {
+    // OPA 由本地侧车承担推理，本进程无会话可加载，直接视为就绪
+    if (id === OPA_MODEL_ID) {
+      this.#activeId = id;
+      return { id, ...IDLE_STATE, status: 'ready', phase: 'ready', progress: 1 };
+    }
     if (this.#loadingId) {
       throw new HttpError(409, `模型 ${this.#loadingId} 正在加载，请稍候`);
     }
@@ -124,6 +145,11 @@ class ModelManager {
 
   /** 手动卸载指定模型，释放其会话 */
   async unload(id) {
+    if (id === OPA_MODEL_ID) {
+      // 侧车常驻，卸载只影响本进程的「活动模型」指针
+      if (this.#activeId === id) this.#activeId = null;
+      return { id, ...IDLE_STATE };
+    }
     if (id !== path.basename(id) || !id) {
       throw new HttpError(400, '非法的模型标识');
     }
