@@ -59,6 +59,8 @@ class OpaEngine:
         self.note: list[str] = []
         self.gallery: dict[str, np.ndarray] = {}
         self.gallery_samples: dict[str, np.ndarray] = {}
+        # 每个主干一套白化统计（loc + 各检测器），融合嵌入用
+        self._whitens: dict[str, tuple] = {}
         self.gallery_meta: dict[str, object] = {}
         # 开集拒识阈值：由支持集留一法 + 真实图两组相似度分布决定（无标签）
         self.attr_threshold: tuple | None = None
@@ -214,10 +216,7 @@ class OpaEngine:
             }
             # ---- 3. open-set attribution (only if a gallery was registered)
             if self.gallery:
-                q = np.asarray(emb, np.float32).reshape(-1)
-                if self._whiten is not None:
-                    mu, M = self._whiten
-                    q = (q - np.asarray(mu, np.float32).reshape(-1)) @ M
+                q = np.asarray(self._fused([im])[0], np.float32).reshape(-1)
                 q = q / (np.linalg.norm(q) + 1e-9)
                 # 每个工具原型可能带前导维度，压平后再点积，避免 (1,) 形状拿去 float()
                 sims = {t: float(np.dot(q, np.asarray(p, np.float32).reshape(-1)))
@@ -280,6 +279,94 @@ class OpaEngine:
                                    dim=-1).float().cpu().numpy())
         return np.concatenate(out, 0) if out else np.zeros((0, 768), np.float32)
 
+    # ---- 多主干融合嵌入 -------------------------------------------------
+    # 实测（docs/53）：把"目标不同、都是零伪造训练"的几个主干各自白化后拼接，
+    # 5-way 10-shot 从 0.703 提到 0.798。查询只需多几次前向，训练侧完全不变。
+    @torch.no_grad()
+    def _raw_trunk(self, trunk: str, paths: list[Path]) -> np.ndarray:
+        """原始特征（未白化）：trunk='loc' 用定位/归因模型，否则用同名检测器"""
+        out = []
+        if trunk == "loc":
+            model = self.loc
+            hook = None
+        else:
+            model = self.dets.get(trunk)
+            if model is None:
+                return np.zeros((0, 768), np.float32)
+            store = {}
+
+            def _hook(m, i, o):
+                store["f"] = i[0]
+
+            hook = model.net.classifier[0].register_forward_hook(_hook)
+        for i in range(0, len(paths), 16):
+            ts = []
+            for item in paths[i:i + 16]:
+                try:
+                    if isinstance(item, Image.Image):
+                        ts.append(_to_tensor(item, Image.BICUBIC))
+                    else:
+                        with Image.open(item) as im:
+                            ts.append(_to_tensor(im, Image.BICUBIC))
+                except Exception:
+                    continue
+            if not ts:
+                continue
+            xb = torch.stack(ts).to(self.device)
+            if trunk == "loc":
+                _, _, f1 = model(xb)
+                _, _, f2 = model(torch.flip(xb, dims=[3]))
+            else:
+                model(xb)
+                f1 = store["f"].flatten(1)
+                model(torch.flip(xb, dims=[3]))
+                f2 = store["f"].flatten(1)
+            out.append(F.normalize(F.normalize(f1.float(), dim=-1)
+                                   + F.normalize(f2.float(), dim=-1), dim=-1).cpu().numpy())
+        if hook is not None:
+            hook.remove()
+        return np.concatenate(out, 0) if out else np.zeros((0, 768), np.float32)
+
+    def _trunk_names(self) -> list[str]:
+        return ["loc"] + sorted(self.dets)
+
+    def _fit_trunk_whitens(self, paths: list[Path]) -> int:
+        """每个主干单独拟白化，统计量只来自真实图"""
+        from sklearn.covariance import ledoit_wolf
+        self._whitens = {}
+        n_used = 0
+        for tr in self._trunk_names():
+            X = self._raw_trunk(tr, paths)
+            if len(X) < 30:
+                continue
+            mu = X.mean(0, keepdims=True)
+            C, _ = ledoit_wolf(X, assume_centered=False)
+            w, V = np.linalg.eigh(C)
+            self._whitens[tr] = (mu, V @ np.diag(1 / np.sqrt(np.maximum(w, 1e-8))) @ V.T)
+            n_used = max(n_used, len(X))
+        return n_used
+
+    def _fused(self, items) -> np.ndarray:
+        """各主干白化后拼接；未拟合到的主干退化为原始 L2。
+
+        items 可以是路径，也可以是已打开的 PIL 图像（在线查询用）。
+        """
+        paths = items
+        parts = []
+        for tr in self._trunk_names():
+            X = self._raw_trunk(tr, paths)
+            if len(X) == 0:
+                continue
+            if tr in self._whitens:
+                mu, M = self._whitens[tr]
+                X = l2n((X - mu.reshape(-1)) @ M)
+            else:
+                X = l2n(X)
+            parts.append(X)
+        if not parts:
+            return np.zeros((0, 768), np.float32)
+        return np.concatenate(parts, 1)
+
     def register_gallery(self, root: str, force: bool = False) -> dict:
         """root 下每个子目录当作一个"工具"，每张图是一个支持样本。
 
@@ -307,10 +394,9 @@ class OpaEngine:
                 if sub.name.lower() in ("real", "_real"):
                     real_paths += files
                     continue
-                E = self._embed_paths(files)
-                if len(E) == 0:
+                if not files:
                     continue
-                raw_support[sub.name] = E
+                raw_support[sub.name] = files
                 meta[sub.name] = len(files)
             if not raw_support:
                 return {"ok": False, "error": "没有找到任何工具子目录"}
@@ -328,22 +414,14 @@ class OpaEngine:
                 ref = [q for sub in base.iterdir() if sub.is_dir()
                        for q in list(sub.rglob("*"))[:40]
                        if q.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
+            # 多主干：每个主干各自用真实图拟白化，然后把支持样本拼到同一空间
+            self._whitens = {}
             self._whiten = None
             if len(ref) >= 30:
-                X = self._embed_paths(ref)
-                if len(X) >= 30:
-                    mu = X.mean(0, keepdims=True)
-                    try:
-                        from sklearn.covariance import ledoit_wolf
-                        C, _ = ledoit_wolf(X, assume_centered=False)
-                    except Exception:
-                        C = np.cov(X.T) + 1e-2 * np.eye(X.shape[1])
-                    w, V = np.linalg.eigh(C)
-                    self._whiten = (mu, V @ np.diag(1 / np.sqrt(np.maximum(w, 1e-8))) @ V.T)
-            # 白化定好之后，才能把支持样本与真实图映射到同一空间
-            samples = {t: self._apply_whiten(E) for t, E in raw_support.items()}
+                self._fit_trunk_whitens(ref)
+            samples = {t: self._fused(P) for t, P in raw_support.items()}
             protos = {t: l2n(S.mean(0)) for t, S in samples.items()}
-            X_ref = self._embed_paths(ref) if len(ref) >= 30 else None
+            X_ref = self._fused(ref) if (ref and samples) else None
             self.gallery = protos
             self.gallery_samples = samples
             # 阈值：已知工具（留一法）与真实图的相似度分布之间取 Youden 最佳点
@@ -351,7 +429,8 @@ class OpaEngine:
                 protos, samples, X_ref)
             self.gallery_meta = {"root": str(base), "per_tool": meta,
                                  "real_samples": len(ref),
-                                 "whitened": self._whiten is not None,
+                                 "whitened": bool(getattr(self, "_whitens", {})),
+                                 "trunks": list(getattr(self, "_whitens", {})),
                                  "reject_thresholds": ([round(float(v), 4)
                                                          for v in self.attr_threshold]
                                                         if self.attr_threshold is not None

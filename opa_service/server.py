@@ -91,6 +91,7 @@ class Handler(BaseHTTPRequestHandler):
                 ENGINE.attr_threshold = None
                 ENGINE.attr_stats = None
                 ENGINE._whiten = None
+                ENGINE._whitens = {}
                 return self._send(200, {"ok": True})
         except Exception as exc:            # noqa: BLE001
             traceback.print_exc()
