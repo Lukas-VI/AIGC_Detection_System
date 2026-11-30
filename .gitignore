@@ -157,3 +157,6 @@ __pycache__/
 
 # IDE
 .trae-html-share-packages/
+
+# OPA 侧车运行日志
+opa_service/*.err
