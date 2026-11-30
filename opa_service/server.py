@@ -86,7 +86,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, out)
             if path == "/gallery/reset":
                 ENGINE.gallery = {}
+                ENGINE.gallery_samples = {}
                 ENGINE.gallery_meta = {}
+                ENGINE.attr_threshold = None
+                ENGINE.attr_stats = None
                 ENGINE._whiten = None
                 return self._send(200, {"ok": True})
         except Exception as exc:            # noqa: BLE001

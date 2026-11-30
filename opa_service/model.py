@@ -12,6 +12,8 @@
 """
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -89,28 +91,46 @@ class DetectorNet(nn.Module):
 
 
 # ---------------------------------------------------------------- 部位几何
-_DET = None
+# YuNet 的 setInputSize 是**检测器对象上的全局状态**，而侧车是多线程 HTTP，
+# 两个请求同时设置不同尺寸就会触发
+#   cv::dnn ... (-215:Assertion failed) buf.shape() == m.shape()
+# 所以检测器必须每线程一份，并且只在尺寸变化时设置。
+_LOCAL = threading.local()
 
 
 def _yunet(weights: str):
-    global _DET
-    if _DET is None:
+    det = getattr(_LOCAL, "det", None)
+    if det is None or getattr(_LOCAL, "path", None) != weights:
         import cv2
-        _DET = cv2.FaceDetectorYN.create(weights, "", (320, 320), 0.5, 0.3, 5000)
-    return _DET
+        det = cv2.FaceDetectorYN.create(weights, "", (320, 320), 0.5, 0.3, 5000)
+        _LOCAL.det = det
+        _LOCAL.path = weights
+        _LOCAL.size = None
+    return det
 
 
 def face_landmarks(rgb: np.ndarray, yunet_path: str):
-    """返回 (box, 5 landmarks) 或 None；box = (x, y, w, h)"""
-    import cv2
-    det = _yunet(yunet_path)
-    h, w = rgb.shape[:2]
-    det.setInputSize((w, h))
-    _, faces = det.detect(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-    if faces is None or len(faces) == 0:
+    """返回 (box, 5 landmarks) 或 None；box = (x, y, w, h)
+
+    任何异常都退化成「没找到脸」，绝不让一个奇怪尺寸的图片把整个请求打成 500。
+    """
+    try:
+        import cv2
+        rgb = np.ascontiguousarray(rgb)
+        h, w = rgb.shape[:2]
+        if h < 32 or w < 32:
+            return None
+        det = _yunet(yunet_path)
+        if getattr(_LOCAL, "size", None) != (w, h):
+            det.setInputSize((w, h))
+            _LOCAL.size = (w, h)
+        _, faces = det.detect(np.ascontiguousarray(rgb[..., ::-1]))
+        if faces is None or len(faces) == 0:
+            return None
+        f = max(faces, key=lambda v: float(v[-1]))
+        return np.asarray(f[:4], np.float32), np.asarray(f[4:14], np.float32).reshape(5, 2)
+    except Exception:
         return None
-    f = max(faces, key=lambda v: float(v[-1]))
-    return np.asarray(f[:4], np.float32), np.asarray(f[4:14], np.float32).reshape(5, 2)
 
 
 def part_masks(box, lm, shape):

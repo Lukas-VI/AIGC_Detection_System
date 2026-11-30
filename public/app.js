@@ -2730,11 +2730,27 @@ function buildOpaSection(opa) {
     .join(' · ');
 
   const attribution = opa.attribution
-    ? `<div class="opa-note">
-         工具归因（k-shot 检索）：<b>${escapeHtml(opa.attribution.top?.[0]?.tool ?? '—')}</b>
-         （相似度 ${Number(opa.attribution.top?.[0]?.similarity ?? 0).toFixed(3)}，
-         领先 ${Number(opa.attribution.margin ?? 0).toFixed(3)}，图库 ${opa.attribution.gallery_size} 个工具）
-       </div>`
+    ? (() => {
+        const a = opa.attribution;
+        const top = a.top?.[0] ?? {};
+        const sig = a.signals ?? {};
+        const ths = a.thresholds ?? [];
+        const badge = a.votes === 3
+          ? '<b style="color:#38d39f">已注册工具（高置信）</b>'
+          : a.votes === 2
+            ? '<b style="color:#ffb340">证据不足，建议复核</b>'
+            : '<b style="color:#ff5d6c">未知工具（拒识）</b>';
+        const detail = ths.length === 3
+          ? `（top1 ${Number(sig.top1 ?? 0).toFixed(3)}≥${ths[0]}，
+              margin ${Number(sig.margin ?? 0).toFixed(3)}≥${ths[1]}，
+              z ${Number(sig.z ?? 0).toFixed(2)}≥${ths[2]}）`
+          : '';
+        return `<div class="opa-note">
+          开集归因：${badge} —— 最接近 <b>${escapeHtml(top.tool ?? '—')}</b>
+          （相似度 ${Number(top.similarity ?? 0).toFixed(3)}，图库 ${a.gallery_size} 个工具）
+          ${detail}
+        </div>`;
+      })()
     : '';
 
   const notes = (opa.notes ?? []).length

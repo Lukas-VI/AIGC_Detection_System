@@ -25,16 +25,19 @@ async function attribute(path) {
   return out.opa?.attribution?.top?.[0]?.tool ?? null;
 }
 
+const N = Number(process.env.PER_TOOL || 3);
 const cases = [];
-for (const tool of ['celebdf_resynth', 'df40_fsgan', 'df40_faceswap', 'swap_deepfakes', 'reenact_sadtalker']) {
+for (const tool of readdirSync(KSET).filter((d) => !d.startsWith('.'))) {
   const dir = join(KSET, tool, 'query');
-  for (const f of readdirSync(dir).slice(0, 6)) cases.push({ tool, path: join(dir, f) });
+  for (const f of readdirSync(dir).slice(0, N)) cases.push({ tool, path: join(dir, f) });
 }
 
 let hit = 0;
+let rejected = 0;
 const perTool = {};
 for (const c of cases) {
   const got = await attribute(c.path);
+  if (got === null) rejected += 1;
   const ok = got === c.tool;
   hit += ok ? 1 : 0;
   perTool[c.tool] ??= { ok: 0, n: 0 };
@@ -42,5 +45,6 @@ for (const c of cases) {
   perTool[c.tool].ok += ok ? 1 : 0;
   if (!ok) console.log(`  miss: ${c.tool} -> ${got}`);
 }
-console.log(`top-1 accuracy over ${cases.length} queries: ${(hit / cases.length * 100).toFixed(1)}%`);
+console.log(`queries=${cases.length}  top-1=${(hit / cases.length * 100).toFixed(1)}%  ` +
+  `rejected=${rejected}  coverage=${((cases.length - rejected) / cases.length * 100).toFixed(1)}%`);
 for (const [t, v] of Object.entries(perTool)) console.log(`  ${t.padEnd(20)} ${v.ok}/${v.n}`);

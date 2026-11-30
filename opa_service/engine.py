@@ -29,6 +29,10 @@ from PIL import Image, ImageDraw
 
 from model import PARTS, PART_ZH, DetectorNet, LocaliserAIO, face_landmarks, part_masks
 
+
+def l2n(x: np.ndarray) -> np.ndarray:
+    return x / (np.linalg.norm(x, axis=-1, keepdims=True) + 1e-9)
+
 SZ = 256
 GRID = 32          # 证据栅格边长（复用平台详情页的 heatmap 展示）
 DEFAULT_WEIGHTS = r"E:\sysu-exchange\Projects\OPA\weights"
@@ -54,7 +58,11 @@ class OpaEngine:
         self.loaded: dict[str, object] = {}
         self.note: list[str] = []
         self.gallery: dict[str, np.ndarray] = {}
+        self.gallery_samples: dict[str, np.ndarray] = {}
         self.gallery_meta: dict[str, object] = {}
+        # 开集拒识阈值：由支持集留一法 + 真实图两组相似度分布决定（无标签）
+        self.attr_threshold: tuple | None = None
+        self.attr_stats: dict[str, float | None] | None = None
         self._whiten: tuple[np.ndarray, np.ndarray] | None = None
         # 参考分布：一组**真实图**的集成分数（排序后），用来把原始分数换成百分位。
         # 这是 real-only 路线的核心可部署性主张：不需要任何伪造样本或标签。
@@ -215,10 +223,37 @@ class OpaEngine:
                 sims = {t: float(np.dot(q, np.asarray(p, np.float32).reshape(-1)))
                         for t, p in self.gallery.items()}
                 ranked = sorted(sims.items(), key=lambda kv: -kv[1])
+                vals = np.array([v for _, v in ranked], np.float64)
+                top1 = float(vals[0])
+                margin = float(vals[0] - vals[1]) if len(vals) > 1 else 0.0
+                z = float((top1 - vals.mean()) / (vals.std() + 1e-9))
+                votes = None
+                if self.attr_threshold is not None:
+                    t1, tm, tz = self.attr_threshold
+                    votes = int(top1 >= t1) + int(margin >= tm) + int(z >= tz)
+                if votes is None:
+                    decision = "属于已注册工具"
+                elif votes == 3:
+                    decision = "属于已注册工具（高置信）"
+                elif votes == 2:
+                    decision = "可能属于该工具，但证据不足，建议人工复核"
+                else:
+                    decision = "未知工具（拒识）"
                 res["attribution"] = {
                     "top": [{"tool": t, "similarity": s} for t, s in ranked[:3]],
-                    "margin": float(ranked[0][1] - ranked[1][1]) if len(ranked) > 1 else None,
+                    "margin": margin,
                     "gallery_size": len(self.gallery),
+                    # 开集拒识：三条统计量（top1 / margin / z）各自与阈值比较，
+                    # 三条全过才判"已注册"，两条过判"证据不足"，否则拒识。
+                    "signals": {"top1": round(top1, 4), "margin": round(margin, 4),
+                                "z": round(z, 4)},
+                    "thresholds": ([round(float(v), 4) for v in self.attr_threshold]
+                                   if self.attr_threshold is not None else None),
+                    "votes": votes,
+                    "accepted": (votes == 3) if votes is not None else True,
+                    "decision": decision,
+                    "stats": ({k: (round(v, 4) if isinstance(v, float) else v)
+                               for k, v in (self.attr_stats or {}).items()} or None),
                 }
         if self.note:
             res["notes"] = self.note
@@ -259,6 +294,7 @@ class OpaEngine:
             real_paths: list[Path] = []
             protos: dict[str, np.ndarray] = {}
             meta: dict[str, int] = {}
+            raw_support: dict[str, np.ndarray] = {}
             for sub in sorted(p for p in base.iterdir() if p.is_dir()):
                 # 规范化的 k-shot 工具集把注册样本放在 <tool>/support；
                 # 若存在就只读那一层，避免把 query 也当支持样本（会虚高）
@@ -274,10 +310,9 @@ class OpaEngine:
                 E = self._embed_paths(files)
                 if len(E) == 0:
                     continue
-                p = E.mean(0)
-                protos[sub.name] = p / (np.linalg.norm(p) + 1e-9)
+                raw_support[sub.name] = E
                 meta[sub.name] = len(files)
-            if not protos:
+            if not raw_support:
                 return {"ok": False, "error": "没有找到任何工具子目录"}
 
             # 白化：优先用图库里的 real 子目录；其次用**同级目录**的 real
@@ -305,11 +340,95 @@ class OpaEngine:
                         C = np.cov(X.T) + 1e-2 * np.eye(X.shape[1])
                     w, V = np.linalg.eigh(C)
                     self._whiten = (mu, V @ np.diag(1 / np.sqrt(np.maximum(w, 1e-8))) @ V.T)
+            # 白化定好之后，才能把支持样本与真实图映射到同一空间
+            samples = {t: self._apply_whiten(E) for t, E in raw_support.items()}
+            protos = {t: l2n(S.mean(0)) for t, S in samples.items()}
+            X_ref = self._embed_paths(ref) if len(ref) >= 30 else None
             self.gallery = protos
+            self.gallery_samples = samples
+            # 阈值：已知工具（留一法）与真实图的相似度分布之间取 Youden 最佳点
+            self.attr_threshold, self.attr_stats = self._fit_reject_threshold(
+                protos, samples, X_ref)
             self.gallery_meta = {"root": str(base), "per_tool": meta,
                                  "real_samples": len(ref),
-                                 "whitened": self._whiten is not None}
+                                 "whitened": self._whiten is not None,
+                                 "reject_thresholds": ([round(float(v), 4)
+                                                         for v in self.attr_threshold]
+                                                        if self.attr_threshold is not None
+                                                        else None),
+                                 "known_sim": (round(self.attr_stats["known_mean"], 4)
+                                               if self.attr_stats else None),
+                                 "unknown_sim": (round(self.attr_stats["unknown_mean"], 4)
+                                                 if self.attr_stats else None)}
             return {"ok": True, **self.gallery_meta}
+
+    def _fit_reject_threshold(self, protos: dict, samples: dict, X_ref: np.ndarray | None):
+        """用**无标签**的两组样本定三条开集拒识阈值（top1 / margin / z-score）。
+
+        known  : 每个支持样本对它自己工具的**留一法**原型相似度（排除自己）；
+        unknown: 真实图（不属于任何工具）与所有原型的最佳相似度及其派生的 margin / z。
+        每条统计量各取 Youden 点（TPR - FPR 最大）；
+        判据为"三条同时满足才算已注册工具"，2/3 视为证据不足、0-1/3 视为拒识。
+        这样"未知"完全由真实图 + 支持集定义，不需要任何伪造标签。
+        """
+        try:
+            names = list(protos)
+            P = np.stack([protos[t] for t in names])
+
+            def signals(Q):
+                S = Q @ P.T
+                srt = np.sort(S, axis=1)
+                top1 = srt[:, -1]
+                margin = srt[:, -1] - srt[:, -2] if S.shape[1] > 1 else np.zeros(len(S))
+                z = (top1 - S.mean(1)) / (S.std(1) + 1e-9)
+                return np.stack([top1, margin, z], 1)
+
+            known = []
+            for t in names:
+                S = samples[t]
+                if len(S) < 3:
+                    continue
+                for j in range(len(S)):
+                    rest = np.delete(S, j, axis=0)
+                    proto = l2n(rest.mean(0))
+                    sims = rest @ proto
+                    srt = np.sort(sims)
+                    known.append([float(srt[-1]),
+                                  float(srt[-1] - srt[-2]) if len(srt) > 1 else 0.0,
+                                  float((srt[-1] - sims.mean()) / (sims.std() + 1e-9))])
+            if not known:
+                return None, None
+            known = np.asarray(known, np.float32)
+            if X_ref is None or len(X_ref) < 10:
+                t1, tm, tz = (float(np.percentile(known[:, c], 5)) for c in range(3))
+                return (t1, tm, tz), {"known_mean": float(known[:, 0].mean()),
+                                      "unknown_mean": None, "youden": None}
+            unk = signals(self._apply_whiten(X_ref))
+            ths, youdens = [], []
+            for c in range(3):
+                best, best_t = -1.0, float(np.percentile(known[:, c], 5))
+                for th in np.unique(np.concatenate([known[:, c], unk[:, c]])):
+                    tpr = float((known[:, c] >= th).mean())
+                    fpr = float((unk[:, c] >= th).mean())
+                    if tpr - fpr > best:
+                        best, best_t = tpr - fpr, float(th)
+                ths.append(best_t)
+                youdens.append(best)
+            stats = {"known_mean": float(known[:, 0].mean()),
+                     "unknown_mean": float(unk[:, 0].mean()),
+                     "youden_top1": float(youdens[0]),
+                     "youden_margin": float(youdens[1]),
+                     "youden_z": float(youdens[2])}
+            return tuple(ths), stats
+        except Exception:
+            return None, None
+
+    def _apply_whiten(self, Z: np.ndarray) -> np.ndarray:
+        Z = np.asarray(Z, np.float32)
+        if self._whiten is None:
+            return Z / (np.linalg.norm(Z, axis=-1, keepdims=True) + 1e-9)
+        mu, M = self._whiten
+        return np.stack([l2n((z - mu.reshape(-1)) @ M) for z in Z]) if len(Z) else Z
 
     def calibrate(self, root: str) -> dict:
         """用一批**真实图**重定参考分布（不需要任何伪造样本或标签）。
