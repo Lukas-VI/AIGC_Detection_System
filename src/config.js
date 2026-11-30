@@ -41,6 +41,9 @@ export const PORT = Number(process.env.PORT) || 3100;
 // 默认只监听本机；需要局域网访问时设置 HOST=0.0.0.0
 export const HOST = process.env.HOST || '127.0.0.1';
 
+/** OPA 真伪取证侧车（Python，默认 3210；见 opa_service/server.py） */
+export const OPA_URL = (process.env.OPA_URL || 'http://127.0.0.1:3210').replace(/\/+$/, '');
+
 /** 多模态检测提供商（OpenAI 兼容接口）默认配置 */
 export const LLM_API_BASE_URL = process.env.LLM_API_BASE_URL || 'http://havensky.cn:6466/v1';
 export const LLM_API_KEY = process.env.LLM_API_KEY || '';

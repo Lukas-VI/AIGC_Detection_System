@@ -4,6 +4,7 @@ import { MAX_UPLOAD_BYTES } from './config.js';
 import { HttpError, asyncHandler } from './errors.js';
 import { imageToTensor } from './image.js';
 import { modelManager } from './models.js';
+import { opaAnalyze, opaCalibrate, opaGallery, opaGalleryReset, opaStatus } from './opa.js';
 import {
   MULTIMODAL_MODEL_ID,
   detectWithProvider,
@@ -69,4 +70,40 @@ api.post('/detect', upload.single('image'), asyncHandler(async (req, res) => {
   const result = await modelManager.infer(tensor, modelId);
 
   res.json({ file: name, ...result });
+}));
+
+/* ===== OPA 真伪取证：转发到本地 Python 侧车（零伪造训练） ===== */
+
+const opaUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { files: 1, fileSize: MAX_UPLOAD_BYTES },
+});
+
+api.get('/opa/status', asyncHandler(async (req, res) => {
+  res.json(await opaStatus());
+}));
+
+/** 单图分析：检测百分位 + 8 个具名部位证据 + 叠加图 + 开集归因 */
+api.post('/opa/analyze', opaUpload.single('image'), asyncHandler(async (req, res) => {
+  if (!req.file) throw new HttpError(400, '缺少图片文件');
+  const base64 = req.file.buffer.toString('base64');
+  res.json(await opaAnalyze(base64, req.file.originalname ?? ''));
+}));
+
+/** 用一批真实图重定检测阈值（零标签、零伪造样本） */
+api.post('/opa/calibrate', asyncHandler(async (req, res) => {
+  const dir = req.body?.dir;
+  if (!dir) throw new HttpError(400, '缺少 dir');
+  res.json(await opaCalibrate(dir));
+}));
+
+/** 注册归因图库：每个子目录 = 一个生成工具 */
+api.post('/opa/gallery', asyncHandler(async (req, res) => {
+  const dir = req.body?.dir;
+  if (!dir) throw new HttpError(400, '缺少 dir');
+  res.json(await opaGallery(dir, Boolean(req.body?.force)));
+}));
+
+api.post('/opa/gallery/reset', asyncHandler(async (req, res) => {
+  res.json(await opaGalleryReset());
 }));
