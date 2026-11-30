@@ -242,7 +242,11 @@ class OpaEngine:
             protos: dict[str, np.ndarray] = {}
             meta: dict[str, int] = {}
             for sub in sorted(p for p in base.iterdir() if p.is_dir()):
-                files = [q for q in sorted(sub.rglob("*"))
+                # 规范化的 k-shot 工具集把注册样本放在 <tool>/support；
+                # 若存在就只读那一层，避免把 query 也当支持样本（会虚高）
+                sdir = sub / "support"
+                src = sdir if sdir.is_dir() else sub
+                files = [q for q in sorted(src.rglob("*"))
                          if q.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
                 if not files:
                     continue
